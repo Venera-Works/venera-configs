@@ -4,28 +4,33 @@ class CopyManga extends ComicSource {
 
     key = "copy_manga_multi_accounts"
 
-    version = "1.4.5"
+    version = "1.4.6"
 
     minAppVersion = "1.6.0"
 
     url = "https://cdn.jsdelivr.net/gh/Venera-Works/venera-configs@main/copy_manga_multi_accounts.js"
 
-    async getReqID() {
+    async getReqID(state = null) {
         if (this.copyRegion === "0") {
             return "";
         }
         const reqIdUrl = "https://marketing.aiacgn.com/api/v2/adopr/query3/?format=json&ident=200100001";
-        let reqId = "";
+        let response;
         try {
-            const response = await Network.get(reqIdUrl, this.headers);
-
-            if (response.status === 200) {
-                const data = JSON.parse(response.body);
-                reqId = data.results.request_id;
-            }
+            response = await Network.get(reqIdUrl, this.headers);
         } catch (e) {
+            return "";
         }
-        return reqId;
+        if (response.status === 210) {
+            if (state) state.aborted = true;
+            CopyManga.parse210Response(response.body);
+        }
+        if (response.status !== 200) return "";
+        try {
+            return JSON.parse(response.body).results.request_id || "";
+        } catch (e) {
+            return "";
+        }
     }
 
     get headers() {
@@ -77,6 +82,59 @@ class CopyManga extends ComicSource {
     static maxRateLimitWaitSeconds = 60
 
     static maxErrorDisplayLength = 200
+
+    static clientRestrictionPatterns = [
+        /更新最新\s*app/i, /破解版本/, /破解版/, /正版/, /等待\s*1\s*小[時时]/, /client restriction/i
+    ]
+
+    static parse210Response(body, { allowWait = false, fallback } = {}) {
+        if (!body || (typeof body === "string" && !body.trim())) {
+            throw fallback || "Unknown 210 response from server (empty body)";
+        }
+        let data;
+        try {
+            data = typeof body === "string" ? JSON.parse(body) : body;
+        } catch (e) {
+            throw fallback || "Unknown 210 response from server (malformed response)";
+        }
+
+        // 两个字段可能同时存在，优先识别明确的客户端限制。
+        const messages = [data?.message, data?.results?.detail]
+            .filter(value => typeof value === "string" && value.trim())
+            .map(value => value.trim());
+        if (!messages.length) throw fallback || "Unknown 210 response from server";
+        const restriction = messages.find(msg => CopyManga.clientRestrictionPatterns.some(pattern => pattern.test(msg)));
+        const waitPattern = /Expected available in\s+(\d+)\s+seconds?/i;
+        const fullMsg = restriction || messages.find(msg => waitPattern.test(msg)) || messages[0];
+        // 宿主会按异常文本触发重新登录和重放，210 文案不能携带认证过期标记。
+        const safeMsg = fullMsg.replace(/login\s+expired/gi, "session-expired");
+        const displayMsg = safeMsg.length > CopyManga.maxErrorDisplayLength
+            ? safeMsg.slice(0, CopyManga.maxErrorDisplayLength - 3) + "..."
+            : safeMsg;
+        if (restriction) throw `Client restriction: ${displayMsg}`;
+        if (fallback) throw fallback;
+
+        const match = fullMsg.match(waitPattern);
+        if (!match) throw `Unknown 210 response: ${displayMsg}`;
+        const seconds = Number(match[1]);
+        if (seconds > CopyManga.maxRateLimitWaitSeconds) {
+            throw `Rate limit too long (${seconds} seconds): ${displayMsg}`;
+        }
+        if (!allowWait || seconds < 1) throw `Rate limit: ${displayMsg}`;
+        return { seconds, displayMsg };
+    }
+
+    async networkGet(url, headers, fallback) {
+        const res = await Network.get(url, headers);
+        if (res.status === 210) CopyManga.parse210Response(res.body, { fallback });
+        return res;
+    }
+
+    async networkPost(url, headers, data, fallback) {
+        const res = await Network.post(url, headers, data);
+        if (res.status === 210) CopyManga.parse210Response(res.body, { fallback });
+        return res;
+    }
 
     get imageHeaders() {
         return {
@@ -166,8 +224,28 @@ class CopyManga extends ComicSource {
         return pseudoid;
     }
 
+    clearDeviceInfo() {
+        this.deleteData("_deviceinfo");
+        this.deleteData("_device");
+        this.deleteData("_pseudoid");
+    }
+
+    static apiHostPattern = /^(?=.{1,253}$)(?:[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?\.)+[a-zA-Z]{2,63}$/
+
+    static isValidApiHost(host) {
+        return typeof host === "string" && CopyManga.apiHostPattern.test(host);
+    }
+
+    get customApiHost() {
+        const raw = this.loadSetting('base_url');
+        const configured = typeof raw === "string" ? raw.trim() : "";
+        return CopyManga.isValidApiHost(configured) &&
+            configured.toLowerCase() !== CopyManga.defaultApiUrl.toLowerCase() ? configured : null;
+    }
+
     get apiUrl() {
-        return `https://${this.loadSetting('base_url')}`
+        const recommended = CopyManga.isValidApiHost(this._runtimeBaseUrl) ? this._runtimeBaseUrl : null;
+        return `https://${this.customApiHost || recommended || CopyManga.defaultApiUrl}`;
     }
 
     get copyRegion() {
@@ -179,6 +257,7 @@ class CopyManga extends ComicSource {
     }
 
     init() {
+        this._runtimeBaseUrl = null;
         // 用于储存 { 作者名 : 英文参数 }
         this.author_path_word_dict = {}
         this._clearMergeState();
@@ -191,7 +270,7 @@ class CopyManga extends ComicSource {
         login: async (account, pwd) => {
             let salt = randomInt(1000, 9999)
             let base64 = Convert.encodeBase64(Convert.encodeUtf8(`${pwd}-${salt}`))
-            let res = await Network.post(
+            let res = await this.networkPost(
                 `${this.apiUrl}/api/v3/login`,
                 {
                     ...this.headers,
@@ -220,7 +299,7 @@ class CopyManga extends ComicSource {
             title: "拷贝漫画M",
             type: "singlePageWithMultiPart",
             load: async () => {
-                let dataStr = await Network.get(
+                let dataStr = await this.networkGet(
                     `${this.apiUrl}/api/v3/h5/homeIndex`,
                     this.headers
                 )
@@ -369,7 +448,7 @@ class CopyManga extends ComicSource {
             }
 
 
-            let res = await Network.get(
+            let res = await this.networkGet(
                 category_url,
                 this.headers
             )
@@ -487,7 +566,7 @@ class CopyManga extends ComicSource {
             // 通过onClickTag传入时有"作者:"前缀，处理这种情况
             if (author && author in this.author_path_word_dict) {
                 let path_word = encodeURIComponent(this.author_path_word_dict[author]);
-                res = await Network.get(
+                res = await this.networkGet(
                     `${this.apiUrl}/api/v3/comics?limit=30&offset=${(page - 1) * 30}&ordering=-datetime_updated&author=${path_word}`,
                     this.headers
                 )
@@ -502,7 +581,7 @@ class CopyManga extends ComicSource {
                 let search_url = this.loadSetting('search_api') === "webAPI"
                     ? `${this.apiUrl}${CopyManga.searchApi}`
                     : `${this.apiUrl}/api/v3/search/comic`
-                res = await Network.get(
+                res = await this.networkGet(
                     `${search_url}?limit=30&offset=${(page - 1) * 30}&q=${keyword}&q_type=${q_type}`,
                     this.headers
                 )
@@ -585,7 +664,7 @@ class CopyManga extends ComicSource {
             let is_collect = isAdding ? 1 : 0;
             let headers = this._headersForToken(token);
             let reqId = await this.getReqID();
-            let comicData = await Network.get(
+            let comicData = await this.networkGet(
                 `${this.apiUrl}/api/v3/comic2/${comicId}?in_mainland=true&request_id=${reqId}&platform=3`,
                 headers
             );
@@ -593,7 +672,7 @@ class CopyManga extends ComicSource {
                 throw `Invalid status code: ${comicData.status}`;
             }
             let comic_id = JSON.parse(comicData.body).results.comic.uuid;
-            let res = await Network.post(
+            let res = await this.networkPost(
                 `${this.apiUrl}/api/v3/member/collect/comic`,
                 {
                     ...headers,
@@ -654,7 +733,7 @@ class CopyManga extends ComicSource {
 
     async _fetchFavoritesPage(token, offset, ordering, name) {
         let url = `${this.apiUrl}/api/v3/member/collect/comics?limit=30&offset=${offset}&free_type=1&ordering=${ordering}`;
-        let res = await Network.get(url, this._headersForToken(token));
+        let res = await this.networkGet(url, this._headersForToken(token));
         if (res.status === 401) {
             throw `${name ? name + " " : ""}Login expired`;
         }
@@ -668,6 +747,11 @@ class CopyManga extends ComicSource {
         };
     }
 
+    // 多账号允许单个账号网络失败，但不能吞掉客户端限制或限流。
+    static isAccessLimit(error) {
+        return typeof error === "string" && /^(Client restriction:|Rate limit)/.test(error);
+    }
+
     async _checkFavoriteAccounts(comicId) {
         let subAccounts = JSON.parse(this.loadSetting('sub_accounts') || '[]');
         // 主号 (index 0) + 附属号 (index 1..n)
@@ -679,14 +763,16 @@ class CopyManga extends ComicSource {
                 if (!token) return null;
                 try {
                     let headers = this._headersForToken(token);
-                    let res = await Network.get(`${this.apiUrl}/api/v3/comic2/${comicId}/query`, headers);
+                    let res = await this.networkGet(`${this.apiUrl}/api/v3/comic2/${comicId}/query`, headers);
                     if (res.status === 200) {
                         let data = JSON.parse(res.body);
                         if (data.results.collect != null) {
                             return String(i);
                         }
                     }
-                } catch (e) {}
+                } catch (e) {
+                    if (CopyManga.isAccessLimit(e)) throw e;
+                }
                 return null;
             })());
         }
@@ -731,6 +817,7 @@ class CopyManga extends ComicSource {
                 if (!pageCache[s.token]) pageCache[s.token] = {};
                 pageCache[s.token][1] = result.list;
             } catch (e) {
+                if (CopyManga.isAccessLimit(e)) throw e;
                 UI.showMessage(`${s.name}: ${e}`);
                 s.total = 0;
             }
@@ -875,55 +962,53 @@ class CopyManga extends ComicSource {
     comic = {
         loadInfo: async (id) => {
             let getChapters = async (id, groups) => {
-                let fetchSingle = async (id, path) => {
-                    let reqId = await this.getReqID();
-                    let res = await Network.get(
-                        `${this.apiUrl}/api/v3/comic/${id}/group/${path}/chapters?limit=100&offset=0&in_mainland=true&request_id=${reqId}`,
-                        this.headers
-                    );
-                    if (res.status !== 200) {
-                        throw `Invalid status code: ${res.status}`;
-                    }
-                    let data = JSON.parse(res.body);
-                    let eps = new Map();
-                    data.results.list.forEach((e) => {
-                        let title = e.name;
-                        let id = e.uuid;
-                        eps.set(id, title);
-                    });
-                    let maxChapter = data.results.total;
-                    if (maxChapter > 100) {
-                        let offset = 100;
-                        while (offset < maxChapter) {
-                            let pageReqId = await this.getReqID();
-                            res = await Network.get(
-                                `${this.apiUrl}/api/v3/comic/${id}/group/${path}/chapters?limit=100&offset=${offset}&in_mainland=true&request_id=${pageReqId}`,
+                if (!groups || typeof groups !== "object" || Array.isArray(groups)) {
+                    throw "Invalid chapter groups";
+                }
+                const keys = Object.keys(groups);
+                if (!keys.length || keys.some(key => {
+                    const path = groups[key]?.path_word;
+                    return typeof path !== "string" || !path.trim();
+                })) {
+                    throw "Invalid chapter groups";
+                }
+                const state = { aborted: false };
+                const result = {};
+                const fetchGroup = async group => {
+                    const eps = new Map();
+                    let total = 1;
+                    try {
+                        const path = groups[group].path_word;
+                        for (let offset = 0; offset < total; offset += 100) {
+                            if (state.aborted) return eps;
+                            const reqId = await this.getReqID(state);
+                            if (state.aborted) return eps;
+                            const res = await Network.get(
+                                `${this.apiUrl}/api/v3/comic/${id}/group/${path}/chapters?limit=100&offset=${offset}&in_mainland=true&request_id=${reqId}`,
                                 this.headers
                             );
+                            if (state.aborted) return eps;
                             if (res.status !== 200) {
+                                state.aborted = true;
+                                if (res.status === 210) CopyManga.parse210Response(res.body);
                                 throw `Invalid status code: ${res.status}`;
                             }
-                            data = JSON.parse(res.body);
-                            data.results.list.forEach((e) => {
-                                let title = e.name;
-                                let id = e.uuid;
-                                eps.set(id, title);
-                            });
-                            offset += 100;
+                            const data = JSON.parse(res.body).results;
+                            if (offset === 0) total = data.total;
+                            for (const chapter of data.list) {
+                                eps.set(chapter.uuid, chapter.name);
+                            }
                         }
+                    } catch (err) {
+                        // 在分组内同步中止，避免等待 Promise.all 传递异常时其他分组继续翻页。
+                        state.aborted = true;
+                        throw err;
                     }
                     return eps;
                 };
-                let keys = Object.keys(groups);
-                let result = {};
-                let futures = [];
-                for (let group of keys) {
-                    let path = groups[group]["path_word"];
-                    futures.push((async () => {
-                        result[group] = await fetchSingle(id, path);
-                    })());
-                }
-                await Promise.all(futures);
+                await Promise.all(keys.map(async group => {
+                    result[group] = await fetchGroup(group);
+                }));
                 if (this.isAppVersionAfter("1.3.0")) {
                     // 支持多分组
                     let sortedResult = new Map();
@@ -950,7 +1035,7 @@ class CopyManga extends ComicSource {
             }
             let reqId = await this.getReqID();
             let results = await Promise.all([
-                Network.get(
+                this.networkGet(
                     `${this.apiUrl}/api/v3/comic2/${id}?in_mainland=true&request_id=${reqId}&platform=3`,
                     this.headers
                 ),
@@ -998,84 +1083,18 @@ class CopyManga extends ComicSource {
             const maxAttempts = 3;
             for (let attempt = 1; attempt <= maxAttempts; attempt++) {
                 let reqId = await this.getReqID();
-                let res = await Network.get(
+                const res = await Network.get(
                     `${this.apiUrl}/api/v3/comic/${comicId}/chapter2/${epId}?in_mainland=true&request_id=${reqId}`,
-                    {
-                        ...this.headers
-                    }
+                    this.headers
                 );
 
                 if (res.status === 210) {
-                    let isEmpty = !res.body || (typeof res.body === "string" && !res.body.trim());
-                    if (isEmpty) {
-                        throw `Unknown 210 response from server (empty body)`;
+                    const { seconds, displayMsg } = CopyManga.parse210Response(res.body, { allowWait: true });
+                    if (attempt === maxAttempts) {
+                        throw `Rate limit retry exhausted after ${maxAttempts} attempts: ${displayMsg}`;
                     }
-
-                    let jsonParsed = false;
-                    let parsed = null;
-                    if (typeof res.body === "string") {
-                        try {
-                            parsed = JSON.parse(res.body);
-                            jsonParsed = true;
-                        } catch (e) {
-                            jsonParsed = false;
-                        }
-                    } else if (typeof res.body === "object" && res.body !== null) {
-                        parsed = res.body;
-                        jsonParsed = true;
-                    }
-
-                    if (!jsonParsed) {
-                        throw `Unknown 210 response from server (malformed response)`;
-                    }
-
-                    let fullMsg = "";
-                    if (parsed && typeof parsed === "object") {
-                        if (typeof parsed.message === "string" && parsed.message.trim()) {
-                            fullMsg = parsed.message.trim();
-                        } else if (parsed.results && typeof parsed.results.detail === "string" && parsed.results.detail.trim()) {
-                            fullMsg = parsed.results.detail.trim();
-                        }
-                    }
-
-                    if (!fullMsg) {
-                        throw `Unknown 210 response from server`;
-                    }
-
-                    const ellipsis = "...";
-                    const displayMsg = fullMsg.length > CopyManga.maxErrorDisplayLength
-                        ? fullMsg.slice(0, Math.max(0, CopyManga.maxErrorDisplayLength - ellipsis.length)) + ellipsis
-                        : fullMsg;
-
-                    const clientRestrictionPatterns = [
-                        /更新最新\s*app/i,
-                        /破解版本/,
-                        /破解版/,
-                        /正版/,
-                        /等待1小時/,
-                        /等待1小时/
-                    ];
-                    if (clientRestrictionPatterns.some(pattern => pattern.test(fullMsg))) {
-                        throw `Client restriction: ${displayMsg}`;
-                    }
-
-                    const rateLimitMatch = fullMsg.match(/Expected available in\s+(\d+)\s+seconds/i);
-                    if (rateLimitMatch) {
-                        const seconds = parseInt(rateLimitMatch[1], 10);
-                        if (seconds > CopyManga.maxRateLimitWaitSeconds) {
-                            throw `Rate limit too long (${seconds} seconds): ${displayMsg}`;
-                        }
-                        if (seconds >= 1 && seconds <= CopyManga.maxRateLimitWaitSeconds) {
-                            if (attempt < maxAttempts) {
-                                await new Promise((resolve) => setTimeout(resolve, seconds * 1000));
-                                continue;
-                            } else {
-                                throw `Rate limit retry exhausted after ${maxAttempts} attempts: ${displayMsg}`;
-                            }
-                        }
-                    }
-
-                    throw `Unknown 210 response: ${displayMsg}`;
+                    await new Promise(resolve => setTimeout(resolve, seconds * 1000));
+                    continue;
                 }
 
                 if (res.status !== 200) {
@@ -1119,15 +1138,13 @@ class CopyManga extends ComicSource {
             if (replyTo) {
                 url = url + `&reply_id=${replyTo}&_update=true`;
             }
-            let res = await Network.get(
+            let res = await this.networkGet(
                 url,
                 this.headers,
+                "210：注冊用戶一天可以發5條評論"
             );
 
             if (res.status !== 200) {
-                if (res.status === 210) {
-                    throw "210：注冊用戶一天可以發5條評論"
-                }
                 throw `Invalid status code: ${res.status}`;
             }
 
@@ -1157,7 +1174,7 @@ class CopyManga extends ComicSource {
             if (!replyTo) {
                 replyTo = '';
             }
-            let res = await Network.post(
+            let res = await this.networkPost(
                 `${this.apiUrl}/api/v3/member/comment`,
                 {
                     ...this.headers,
@@ -1178,7 +1195,7 @@ class CopyManga extends ComicSource {
         },
         loadChapterComments: async (comicId, epId, page, replyTo) => {
             let url = `${this.apiUrl}/api/v3/roasts?chapter_id=${epId}&limit=20&offset=${(page - 1) * 20}`;
-            let res = await Network.get(
+            let res = await this.networkGet(
                 url,
                 this.headers,
             );
@@ -1210,13 +1227,14 @@ class CopyManga extends ComicSource {
             if (!token) {
                 throw "未登录"
             }
-            let res = await Network.post(
+            let res = await this.networkPost(
                 `${this.apiUrl}/api/v3/member/roast`,
                 {
                     ...this.headers,
                     "Content-Type": "application/x-www-form-urlencoded;charset=utf-8",
                 },
                 `chapter_id=${epId}&roast=${encodeURIComponent(content)}`,
+                "210:评论过于频繁或评论内容过短过长"
             );
 
             if (res.status === 401) {
@@ -1224,9 +1242,6 @@ class CopyManga extends ComicSource {
             }
 
             if (res.status !== 200) {
-                if (res.status === 210) {
-                    throw `210:评论过于频繁或评论内容过短过长`;
-                }
                 throw `Invalid status code: ${res.status}`;
             } else {
                 return "ok"
@@ -1349,18 +1364,33 @@ class CopyManga extends ComicSource {
         base_url: {
             title: "API地址",
             type: "input",
-            validator: '^(?!:\\/\\/)(?=.{1,253})([a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?\\.)+[a-zA-Z]{2,}$',
+            validator: CopyManga.apiHostPattern.source,
             default: CopyManga.defaultApiUrl,
         },
         clear_device_info: {
             title: "清除设备信息（将更换设备身份，可能影响登录状态）",
             type: "callback",
             buttonText: "清除信息",
-            callback: () => {
-                this.deleteData("_deviceinfo");
-                this.deleteData("_device");
-                this.deleteData("_pseudoid");
-                this.refreshAppApi();
+            callback: async () => {
+                this.clearDeviceInfo();
+                UI.showMessage("已清除设备信息");
+            }
+        },
+        refresh_api_url: {
+            title: "刷新推荐 API 节点（不覆盖自定义 API 地址）",
+            type: "callback",
+            buttonText: "刷新节点",
+            callback: async () => {
+                const pending = this.refreshAppApi();
+                const seq = this._refreshAppApiSeq;
+                const host = await pending;
+                if (seq !== this._refreshAppApiSeq) return;
+                if (!host) {
+                    UI.showMessage("刷新推荐 API 节点失败");
+                    return;
+                }
+                const hint = this.customApiHost ? "，当前仍优先使用自定义地址" : "";
+                UI.showMessage(`推荐 API 节点为 ${host}${hint}`);
             }
         },
         sub_accounts: {
@@ -1376,23 +1406,30 @@ class CopyManga extends ComicSource {
             callback: async () => {
                 let subAccounts = JSON.parse(this.loadSetting('sub_accounts') || '[]');
                 let ok = 0;
-                for (let i = 0; i < subAccounts.length; i++) {
-                    let acc = subAccounts[i];
-                    let salt = randomInt(1000, 9999);
-                    let base64 = Convert.encodeBase64(Convert.encodeUtf8(`${acc.password}-${salt}`));
-                    let res = await Network.post(
-                        `${this.apiUrl}/api/v3/login`,
-                        {
-                            ...this._headersForToken(""),
-                            "Content-Type": "application/x-www-form-urlencoded;charset=utf-8"
-                        },
-                        `username=${acc.username}&password=${base64}\n&salt=${salt}&authorization=Token+`
-                    );
-                    if (res.status === 200) {
-                        let data = JSON.parse(res.body);
-                        this.saveData(`account_token_${i + 1}`, data.results.token);
-                        ok++;
+                try {
+                    for (let i = 0; i < subAccounts.length; i++) {
+                        let acc = subAccounts[i];
+                        let salt = randomInt(1000, 9999);
+                        let base64 = Convert.encodeBase64(Convert.encodeUtf8(`${acc.password}-${salt}`));
+                        let res = await this.networkPost(
+                            `${this.apiUrl}/api/v3/login`,
+                            {
+                                ...this._headersForToken(""),
+                                "Content-Type": "application/x-www-form-urlencoded;charset=utf-8"
+                            },
+                            `username=${acc.username}&password=${base64}\n&salt=${salt}&authorization=Token+`
+                        );
+                        if (res.status === 200) {
+                            let data = JSON.parse(res.body);
+                            this.saveData(`account_token_${i + 1}`, data.results.token);
+                            ok++;
+                        }
                     }
+                } catch (err) {
+                    const limited = CopyManga.isAccessLimit(err);
+                    const reason = limited ? err : "请求失败，请稍后重试";
+                    UI.showMessage(`附属账号登录${limited ? "受限" : "已停止"}（已成功 ${ok}/${subAccounts.length}）：${reason}`);
+                    return;
                 }
                 UI.showMessage(`附属账号登录: ${ok}/${subAccounts.length} 成功`);
             }
@@ -1440,24 +1477,32 @@ class CopyManga extends ComicSource {
     }
 
     async refreshSearchApi() {
-        let url = "https://www.copy20.com/search"
-        let res = await fetch(url)
-        let searchApi = ""
-        if (res.status === 200) {
-            let text = await res.text()
-            let match = text.match(/const countApi = "([^"]+)"/)
-            if (match && match[1]) {
-                CopyManga.searchApi = match[1]
+        try {
+            const res = await fetch("https://www.copy20.com/search");
+            if (res.status !== 200) return null;
+            const match = (await res.text()).match(/const countApi = "([^"]+)"/);
+            if (match) {
+                CopyManga.searchApi = match[1];
             }
+        } catch (e) {
+            return null;
         }
     }
 
     async refreshAppApi() {
-        const url = "https://api.copy-manga.com/api/v3/system/network2?platform=3"
-        const res = await fetch(url, { headers: this.headers });
-        if (res.status === 200) {
-            let data = await res.json();
-            this.settings.base_url = data.results.api[0][0];
+        const seq = (this._refreshAppApiSeq || 0) + 1;
+        this._refreshAppApiSeq = seq;
+        try {
+            const url = "https://api.copy-manga.com/api/v3/system/network2?platform=3";
+            const res = await fetch(url, { headers: this.headers });
+            if (res.status !== 200) return null;
+            const data = await res.json();
+            const host = data?.results?.api?.[0]?.[0];
+            if (seq !== this._refreshAppApiSeq) return null;
+            this._runtimeBaseUrl = CopyManga.isValidApiHost(host) ? host : null;
+            return this._runtimeBaseUrl;
+        } catch (e) {
+            return null;
         }
     }
 }
