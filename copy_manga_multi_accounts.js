@@ -4,7 +4,7 @@ class CopyManga extends ComicSource {
 
     key = "copy_manga_multi_accounts"
 
-    version = "1.4.7"
+    version = "1.5.0"
 
     minAppVersion = "1.6.0"
 
@@ -38,12 +38,9 @@ class CopyManga extends ComicSource {
     }
 
     _headersForToken(token) {
-        let secret = "M2FmMDg1OTAzMTEwMzJlZmUwNjYwNTUwYTA1NjNhNTM=";
+        let secret = "Z2dteHpxa2pqcndtYnB0YXN0bHNsYjIwMjUuMDUuMjI=";
 
         let now = new Date(Date.now());
-        let year = now.getFullYear();
-        let month = (now.getMonth() + 1).toString().padStart(2, '0');
-        let day = now.getDate().toString().padStart(2, '0');
         let ts = Math.floor(now.getTime() / 1000).toString();
 
         if (!token) {
@@ -58,26 +55,30 @@ class CopyManga extends ComicSource {
             "sha256"
         );
 
-        return {
+        let headers = {
             "User-Agent": `COPY/${CopyManga.copyAppVersion}`,
-            "source": "copyApp",
             "deviceinfo": this.deviceinfo,
-            "dt": `${year}.${month}.${day}`,
-            "platform": "3",
+            "platform": "1",
             "referer": `com.copymanga.app-${CopyManga.copyAppVersion}`,
             "version": CopyManga.copyAppVersion,
             "device": this.device,
             "pseudoid": this.pseudoid,
-            "Accept": "application/json",
+            "Accept": "*/*",
             "region": this.copyRegion,
-            "authorization": `Token${token}`,
             "umstring": "b4c89ca4104ea9a97750314d791520ac",
+            "webp": "1",
+            "versionCode": "85",
             "x-auth-timestamp": ts,
+            "tapString": ts,
             "x-auth-signature": sig,
         };
+        if (token) headers["authorization"] = `Token${token}`;
+        return headers;
     }
 
-    static copyAppVersion = "3.0.6"
+    static copyAppVersion = "3.1.1"
+
+    static copyAppVersionCode = "85"
 
     static maxRateLimitWaitSeconds = 60
 
@@ -148,7 +149,9 @@ class CopyManga extends ComicSource {
 
     static defaultImageQuality = "1500"
 
-    static defaultApiUrl = 'api.copy4000.com'
+    static defaultApiUrl = 'api.copy202602.com'
+
+    static defaultDetailApiUrl = 'mapi.elfgjfghkk.club'
 
     static searchApi = "/api/kb/web/searchb/comics"
 
@@ -257,6 +260,11 @@ class CopyManga extends ComicSource {
         return `https://${this.apiHost}`;
     }
 
+    get detailApiUrl() {
+        const host = this.loadData("_detail_api_host");
+        return `https://${CopyManga.isValidApiHost(host) ? host : CopyManga.defaultDetailApiUrl}`;
+    }
+
     get copyRegion() {
         return this.loadSetting('region') || this.defaultCopyRegion
     }
@@ -310,7 +318,7 @@ class CopyManga extends ComicSource {
             type: "singlePageWithMultiPart",
             load: async () => {
                 let dataStr = await this.networkGet(
-                    `${this.apiUrl}/api/v3/h5/homeIndex`,
+                    `${this.apiUrl}/api/v3/h5/homeIndex2`,
                     this.headers
                 )
 
@@ -675,7 +683,7 @@ class CopyManga extends ComicSource {
             let headers = this._headersForToken(token);
             let reqId = await this.getReqID();
             let comicData = await this.networkGet(
-                `${this.apiUrl}/api/v3/comic2/${comicId}?in_mainland=true&request_id=${reqId}&platform=3`,
+                `${this.detailApiUrl}/api/v3/comic2/${comicId}?in_mainland=true&request_id=${reqId}`,
                 headers
             );
             if (comicData.status !== 200) {
@@ -773,7 +781,7 @@ class CopyManga extends ComicSource {
                 if (!token) return null;
                 try {
                     let headers = this._headersForToken(token);
-                    let res = await this.networkGet(`${this.apiUrl}/api/v3/comic2/${comicId}/query`, headers);
+                    let res = await this.networkGet(`${this.detailApiUrl}/api/v3/comic2/${comicId}/query`, headers);
                     if (res.status === 200) {
                         let data = JSON.parse(res.body);
                         if (data.results.collect != null) {
@@ -994,7 +1002,7 @@ class CopyManga extends ComicSource {
                             const reqId = await this.getReqID(state);
                             if (state.aborted) return eps;
                             const res = await Network.get(
-                                `${this.apiUrl}/api/v3/comic/${id}/group/${path}/chapters?limit=100&offset=${offset}&in_mainland=true&request_id=${reqId}`,
+                                `${this.detailApiUrl}/api/v3/comic/${id}/group/${path}/chapters?limit=100&offset=${offset}&platform=1`,
                                 this.headers
                             );
                             if (state.aborted) return eps;
@@ -1046,7 +1054,7 @@ class CopyManga extends ComicSource {
             let reqId = await this.getReqID();
             let results = await Promise.all([
                 this.networkGet(
-                    `${this.apiUrl}/api/v3/comic2/${id}?in_mainland=true&request_id=${reqId}&platform=3`,
+                    `${this.detailApiUrl}/api/v3/comic2/${id}?in_mainland=true&request_id=${reqId}`,
                     this.headers
                 ),
                 getFavoriteStatus.bind(this)(id)
@@ -1094,7 +1102,7 @@ class CopyManga extends ComicSource {
             for (let attempt = 1; attempt <= maxAttempts; attempt++) {
                 let reqId = await this.getReqID();
                 const res = await Network.get(
-                    `${this.apiUrl}/api/v3/comic/${comicId}/chapter2/${epId}?in_mainland=true&request_id=${reqId}`,
+                    `${this.detailApiUrl}/api/v3/comic/${comicId}/chapter/${epId}?platform=1`,
                     this.headers
                 );
 
@@ -1114,11 +1122,13 @@ class CopyManga extends ComicSource {
                 let data = JSON.parse(res.body);
                 // Handle image link sorting
                 let imagesUrls = data.results.chapter.contents.map((e) => e.url);
-                let orders = data.results.chapter.words;
+                let orders = Array.isArray(data.results.chapter.words)
+                    ? data.results.chapter.words
+                    : imagesUrls.map((_, i) => i);
 
                 // Replace origin images urls to selected quality images urls
                 let hdImagesUrls = imagesUrls.map((url) =>
-                    url.replace(/([./])c\d+x\.[a-zA-Z]+$/, `$1c${this.imageQuality}x.webp`)
+                    url.replace(/([./])[ch]\d+x\.[a-zA-Z]+$/, `$1c${this.imageQuality}x.webp`)
                 )
 
                 let images = new Array(hdImagesUrls.length).fill(""); // Initialize an array with the same length as imagesUrls
@@ -1547,7 +1557,7 @@ class CopyManga extends ComicSource {
         const seq = (this._refreshAppApiSeq || 0) + 1;
         this._refreshAppApiSeq = seq;
         try {
-            const url = "https://api.copy-manga.com/api/v3/system/network2?platform=3";
+            const url = "https://api.copy202602.com/api/v3/system/network2?platform=1";
             const res = await fetch(url, { headers: this.headers });
             if (res.status !== 200) return null;
             const data = await res.json();
