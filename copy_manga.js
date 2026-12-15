@@ -4,7 +4,7 @@ class CopyManga extends ComicSource {
 
     key = "copy_manga"
 
-    version = "1.4.8"
+    version = "1.4.9"
 
     minAppVersion = "1.6.0"
 
@@ -266,9 +266,18 @@ class CopyManga extends ComicSource {
             configured.toLowerCase() !== CopyManga.defaultApiUrl.toLowerCase() ? configured : null;
     }
 
+    get prefersRecommendedApi() {
+        return this.loadData("_prefer_recommended_api") === true;
+    }
+
+    get apiHost() {
+        const custom = this.customApiHost;
+        if (custom && !this.prefersRecommendedApi) return custom;
+        return this._runtimeBaseUrl || custom || CopyManga.defaultApiUrl;
+    }
+
     get apiUrl() {
-        const recommended = CopyManga.isValidApiHost(this._runtimeBaseUrl) ? this._runtimeBaseUrl : null;
-        return `https://${this.customApiHost || recommended || CopyManga.defaultApiUrl}`;
+        return `https://${this.apiHost}`;
     }
 
     get copyRegion() {
@@ -280,7 +289,8 @@ class CopyManga extends ComicSource {
     }
 
     init() {
-        this._runtimeBaseUrl = null;
+        const cachedHost = this.loadData("_recommended_api_host");
+        this._runtimeBaseUrl = CopyManga.isValidApiHost(cachedHost) ? cachedHost : null;
         // 用于储存 { 作者名 : 英文参数 }
         this.author_path_word_dict = {}
         this.refreshSearchApi()
@@ -1122,13 +1132,13 @@ class CopyManga extends ComicSource {
             default: 'baseAPI'
         },
         base_url: {
-            title: "API地址",
+            title: "自定义 API 地址",
             type: "input",
             validator: CopyManga.apiHostPattern.source,
             default: CopyManga.defaultApiUrl,
         },
         clear_device_info: {
-            title: "清除设备信息（将更换设备身份，可能影响登录状态）",
+            title: "清除设备信息",
             type: "callback",
             buttonText: "清除信息",
             callback: async () => {
@@ -1137,7 +1147,7 @@ class CopyManga extends ComicSource {
             }
         },
         refresh_api_url: {
-            title: "刷新推荐 API 节点（不覆盖自定义 API 地址）",
+            title: "刷新推荐 API 节点",
             type: "callback",
             buttonText: "刷新节点",
             callback: async () => {
@@ -1145,16 +1155,60 @@ class CopyManga extends ComicSource {
                 const seq = this._refreshAppApiSeq;
                 const host = await pending;
                 if (seq !== this._refreshAppApiSeq) return;
-                if (!host) {
-                    UI.showMessage("刷新推荐 API 节点失败");
+
+                const custom = this.customApiHost;
+                const current = this.apiHost;
+                if (custom && this.prefersRecommendedApi) {
+                    const status = host ? "已使用推荐节点" : "刷新推荐 API 节点失败";
+                    UI.showDialog(
+                        "推荐 API 节点",
+                        `${status}\n当前节点：${current}\n自定义节点：${custom}`,
+                        [
+                            { text: "关闭", style: "text", callback: () => {} },
+                            {
+                                text: "切回自定义节点",
+                                style: "filled",
+                                callback: () => {
+                                    if (seq !== this._refreshAppApiSeq) return;
+                                    this.deleteData("_prefer_recommended_api");
+                                    UI.showMessage(`当前节点：${this.apiHost}`);
+                                }
+                            }
+                        ]
+                    );
                     return;
                 }
-                const hint = this.customApiHost ? "，当前仍优先使用自定义地址" : "";
-                UI.showMessage(`推荐 API 节点为 ${host}${hint}`);
+
+                if (!host) {
+                    UI.showMessage(`刷新推荐 API 节点失败，当前节点：${current}`);
+                    return;
+                }
+
+                if (!custom) {
+                    UI.showMessage(`已使用推荐节点：${current}`);
+                    return;
+                }
+
+                UI.showDialog(
+                    "推荐 API 节点",
+                    `当前节点：${current}\n推荐节点：${host}`,
+                    [
+                        { text: "保留当前节点", style: "text", callback: () => {} },
+                        {
+                            text: "使用推荐节点",
+                            style: "filled",
+                            callback: () => {
+                                if (seq !== this._refreshAppApiSeq) return;
+                                this.saveData("_prefer_recommended_api", true);
+                                UI.showMessage(`已使用推荐节点：${this.apiHost}`);
+                            }
+                        }
+                    ]
+                );
             }
         },
         auto_clear_device_info: {
-            title: "每次操作使用临时设备信息（不写入漫画源数据；高频切换可能触发风控）",
+            title: "每次操作使用临时设备信息",
             type: "switch",
             default: false
         },
@@ -1212,9 +1266,12 @@ class CopyManga extends ComicSource {
             if (res.status !== 200) return null;
             const data = await res.json();
             const host = data?.results?.api?.[0]?.[0];
-            if (seq !== this._refreshAppApiSeq) return null;
-            this._runtimeBaseUrl = CopyManga.isValidApiHost(host) ? host : null;
-            return this._runtimeBaseUrl;
+            if (seq !== this._refreshAppApiSeq || !CopyManga.isValidApiHost(host)) return null;
+            if (host !== this._runtimeBaseUrl) {
+                this.saveData("_recommended_api_host", host);
+                this._runtimeBaseUrl = host;
+            }
+            return host;
         } catch (e) {
             return null;
         }
