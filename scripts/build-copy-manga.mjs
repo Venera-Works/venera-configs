@@ -10,6 +10,13 @@ import { Settings } from '../src/copy_manga/settings.mjs';
 import * as single from '../src/copy_manga/single.mjs';
 import { MergedFavorites } from '../src/copy_manga/merge.mjs';
 import * as multi from '../src/copy_manga/multi.mjs';
+import { Metadata as NextMetadata, Limits as NextLimits, Defaults as NextDefaults, Categories as NextCategories } from '../src/copy_manga_next/protocol.mjs';
+import { Session as NextSession, Account as NextAccount, ImageHeaders as NextImageHeaders, Device as NextDevice } from '../src/copy_manga_next/session.mjs';
+import { RequestId as NextRequestId, Transport as NextTransport, Routing as NextRouting, Refresh as NextRefresh } from '../src/copy_manga_next/transport.mjs';
+import { Explore as NextExplore, Catalog as NextCatalog } from '../src/copy_manga_next/catalog.mjs';
+import { Comic as NextComic } from '../src/copy_manga_next/comic.mjs';
+import { Settings as NextSettings } from '../src/copy_manga_next/settings.mjs';
+import * as nextSingle from '../src/copy_manga_next/single.mjs';
 
 const args = process.argv.slice(2);
 if (args.length && (args.length !== 1 || args[0] !== '--check')) {
@@ -19,6 +26,12 @@ const checkOnly = args.includes('--check');
 const root = new URL('../', import.meta.url);
 const index = JSON.parse(readFileSync(new URL('index.json', root), 'utf8'));
 const banner = '// Generated from src/copy_manga/ by node scripts/build-copy-manga.mjs. Do not edit.';
+const nextBanner = '// Generated from src/copy_manga_next/ by node scripts/build-copy-manga.mjs. Do not edit.';
+const nextFragments = [
+    NextMetadata, NextRequestId, NextSession, NextLimits, NextTransport, NextImageHeaders, NextDefaults,
+    NextDevice, nextSingle.DeviceContext, NextRouting, NextAccount, NextExplore, NextCategories, NextCatalog,
+    nextSingle.Favorites, NextComic, NextSettings, NextRefresh,
+];
 
 // The modules are syntax-checked JS templates. Never instantiate them here.
 // Function#toString preserves the original class members, comments and literals.
@@ -29,7 +42,7 @@ function body(fragment) {
 }
 
 // Reserve $COPY_ for template markers. Ordinary text such as $token stays literal.
-function generate(key, variant) {
+function generate(key, variant, parts = null) {
     const fileName = key + '.js';
     const entries = index.filter(entry => entry.key === key || entry.fileName === fileName);
     const [entry] = entries;
@@ -38,7 +51,7 @@ function generate(key, variant) {
         throw new Error(`index.json: expected one matching key, fileName and x.y.z version for ${key}`);
     }
 
-    const fragments = [
+    const fragments = parts || [
         Metadata, RequestId, Session, Limits, Transport, ImageHeaders, Defaults,
         Device, variant.DeviceContext, Routing, Account, Explore, Categories, Catalog,
         variant.Favorites, ...(variant === multi ? [MergedFavorites] : []), Comic, Settings, Refresh,
@@ -63,7 +76,7 @@ function generate(key, variant) {
         if (!Object.hasOwn(values, slot)) throw new Error(`${fileName}: unknown template slot $COPY_${slot}`);
         return values[slot];
     });
-    const code = `${banner}\nclass CopyManga extends ComicSource {\n\n${rendered}\n}\n`;
+    const code = `${parts ? nextBanner : banner}\nclass CopyManga extends ComicSource {\n\n${rendered}\n}\n`;
     const versions = [...code.matchAll(/^\s*version\s*=\s*"([^"]+)"/gm)];
     if (versions.length !== 1 || versions[0][1] !== entry.version) {
         throw new Error(`${fileName}: expected version = "${entry.version}" from index.json`);
@@ -89,7 +102,11 @@ function check(path, { fileName, version, expected }) {
 }
 
 // Validate both entries before overwriting either source.
-const outputs = [generate('copy_manga', single), generate('copy_manga_multi_accounts', multi)];
+const outputs = [
+    generate('copy_manga', single),
+    generate('copy_manga_multi_accounts', multi),
+    generate('copy_manga_next', nextSingle, nextFragments),
+];
 for (const output of outputs) {
     const { fileName, expected } = output;
     const path = new URL(fileName, root);

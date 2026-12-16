@@ -12,6 +12,12 @@
         "version": "1.5.1"
     },
     {
+        "name": "拷贝漫画 Next",
+        "fileName": "copy_manga_next.js",
+        "key": "copy_manga_next",
+        "version": "1.0.0"
+    },
+    {
         "name": "Komiic",
         "fileName": "komiic.js",
         "key": "Komiic",
